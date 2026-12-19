@@ -1,0 +1,165 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (CHIVEN SPINNING Stock Management System)
+    // ===============================================================
+    //
+    // Architecture Note:
+    //   All writes (create, update, delete) across all collections are
+    //   executed exclusively server-side by Vercel Serverless Functions
+    //   using the Firebase Admin SDK (which bypasses client security rules).
+    //   Client browsers are strictly read-only on allowed collections.
+    //
+    // Collection: users
+    // Document ID: {uid} (matches Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, 1..128 chars)
+    //   - name: string (required, 1..100 chars)
+    //   - email: string (required, valid email, <= 254 chars)
+    //   - role: string (required, e.g. 'admin' | 'staff')
+    //   - isActive: bool (required)
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // Collection: items
+    // Document ID: {itemId}
+    // Fields:
+    //   - itemCode: string (required, indexed)
+    //   - category: string (required, indexed)
+    //   - currentStock: number (required, >= 0, server-managed)
+    //   - isActive: bool (required, indexed)
+    //   - (additional item metadata managed by server)
+    //
+    // Collection: transactions
+    // Document ID: {txnId}
+    // Fields:
+    //   - itemId: string (required, indexed)
+    //   - type: string (required, indexed)
+    //   - transactionDate: timestamp (required, indexed)
+    //   - (additional immutable ledger fields managed by server)
+    //
+    // Collection: settings
+    // Document ID: {docId}
+    // Fields:
+    //   - Company configuration fields (server-managed)
+    //
+    // Collection: idempotencyKeys
+    // Document ID: {keyId}
+    // Fields:
+    //   - Server-only idempotency tracking records (never client-accessible)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the document with the given UID.
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Verify UID hasn't been tampered with on create (for reference/schema parity).
+    function uidUnchanged() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure UID field is not modified on update (for reference/schema parity).
+    function uidNotModified() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate email format.
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 254
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Check if the authenticated user has an existing, active profile in users/{uid}.
+    function isActiveUser() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', false) == true;
+    }
+
+    // Check if the authenticated user is both active and holds the 'admin' role.
+    function isActiveAdmin() {
+      return isActiveUser()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin';
+    }
+
+    // ===============================================================
+    // Domain Validators (Server-enforced schema reference)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'role', 'isActive', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'role', 'isActive', 'createdAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && isValidEmail(data.email)
+        && data.role is string && data.role.size() > 0 && data.role.size() <= 32
+        && data.isActive is bool
+        && data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users collection:
+    // - Users may only read their own profile via get (or an active admin may get a user doc).
+    // - Client list queries are denied to prevent user/PII enumeration.
+    // - All client writes are denied to prevent self-registration, role escalation, or deactivation bypass.
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isActiveAdmin();
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Items collection:
+    // - Active signed-in users may read (get and list) stock items.
+    // - All client writes are denied so currentStock and item records cannot be modified from the browser.
+    match /items/{itemId} {
+      allow read: if isActiveUser();
+      allow write: if false;
+    }
+
+    // Transactions collection (immutable stock ledger):
+    // - Active signed-in users may read (get and list) transaction history.
+    // - All client writes are denied so the ledger remains strictly immutable from the client.
+    match /transactions/{txnId} {
+      allow read: if isActiveUser();
+      allow write: if false;
+    }
+
+    // Settings collection:
+    // - Active signed-in users may read company settings.
+    // - All client writes are denied; updates occur exclusively via Admin SDK API endpoints.
+    match /settings/{docId} {
+      allow read: if isActiveUser();
+      allow write: if false;
+    }
+
+    // Idempotency keys collection:
+    // - Strictly server-only; never readable or writable from the client.
+    match /idempotencyKeys/{keyId} {
+      allow read, write: if false;
+    }
+
+    // Explicit catch-all default deny for all other paths and subcollections.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
